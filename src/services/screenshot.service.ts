@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { FastifyBaseLogger } from "fastify";
+import type { Page } from "playwright";
 import type { SessionManager } from "../browser/session-manager.js";
 import type { AppConfig } from "../config/env.js";
 import { AppError, errors } from "../utils/errors.js";
@@ -32,6 +33,41 @@ export interface ScreenshotMetadata {
 interface StoredScreenshot extends ScreenshotMetadata {
   ownerId: string;
   sessionId: string;
+}
+
+interface RootScrollbarState {
+  value: string;
+  priority: string;
+}
+
+/**
+ * Hide the root scrollbar while capturing a full-page screenshot. Playwright
+ * derives the full-page width from the document layout width. A classic
+ * scrollbar reduces that width below the viewport, so the PNG width would
+ * depend on the host's scrollbar rendering. Restore the original inline style
+ * afterwards even when capture fails.
+ */
+async function hideRootScrollbar(page: Page): Promise<() => Promise<void>> {
+  const previous = await page.evaluate((): RootScrollbarState => {
+    const root = document.documentElement;
+    const value = root.style.getPropertyValue("scrollbar-width");
+    const priority = root.style.getPropertyPriority("scrollbar-width");
+    root.style.setProperty("scrollbar-width", "none", "important");
+    return { value, priority };
+  });
+
+  return async (): Promise<void> => {
+    await page
+      .evaluate((state: RootScrollbarState) => {
+        const root = document.documentElement;
+        if (state.value === "") {
+          root.style.removeProperty("scrollbar-width");
+        } else {
+          root.style.setProperty("scrollbar-width", state.value, state.priority);
+        }
+      }, previous)
+      .catch(() => undefined);
+  };
 }
 
 function readPngDimensions(buffer: Buffer): { width: number; height: number } | null {
@@ -66,30 +102,36 @@ export class ScreenshotService {
     const fullPage = options.fullPage === true;
 
     try {
-      if (fullPage) {
-        const dimensions = await session.page.evaluate(() => {
-          const root = document.documentElement;
-          const body = document.body;
-          return {
-            width: Math.max(root.scrollWidth, body?.scrollWidth ?? 0),
-            height: Math.max(root.scrollHeight, body?.scrollHeight ?? 0),
-          };
-        });
-        if (
-          dimensions.width > MAX_SCREENSHOT_DIMENSION ||
-          dimensions.height > MAX_SCREENSHOT_DIMENSION ||
-          dimensions.width * dimensions.height > MAX_SCREENSHOT_AREA
-        ) {
-          throw errors.screenshotTooLarge("The full page is too large to capture safely.");
+      const restoreScrollbar = fullPage ? await hideRootScrollbar(session.page) : undefined;
+      let buffer: Buffer;
+      try {
+        if (fullPage) {
+          const dimensions = await session.page.evaluate(() => {
+            const root = document.documentElement;
+            const body = document.body;
+            return {
+              width: Math.max(root.scrollWidth, body?.scrollWidth ?? 0),
+              height: Math.max(root.scrollHeight, body?.scrollHeight ?? 0),
+            };
+          });
+          if (
+            dimensions.width > MAX_SCREENSHOT_DIMENSION ||
+            dimensions.height > MAX_SCREENSHOT_DIMENSION ||
+            dimensions.width * dimensions.height > MAX_SCREENSHOT_AREA
+          ) {
+            throw errors.screenshotTooLarge("The full page is too large to capture safely.");
+          }
         }
-      }
 
-      const buffer = await session.page.screenshot({
-        type: "png",
-        fullPage,
-        caret: "hide",
-        timeout: this.config.actionTimeoutMs,
-      });
+        buffer = await session.page.screenshot({
+          type: "png",
+          fullPage,
+          caret: "hide",
+          timeout: this.config.actionTimeoutMs,
+        });
+      } finally {
+        if (restoreScrollbar !== undefined) await restoreScrollbar();
+      }
 
       if (buffer.length > this.config.screenshotMaxBytes) {
         throw errors.screenshotTooLarge();
