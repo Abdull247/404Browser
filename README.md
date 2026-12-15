@@ -31,11 +31,14 @@ It runs a single shared Chromium process, creates an isolated browser context fo
 - Shared headless Chromium, one Playwright `BrowserContext` and one page per session.
 - Session configuration: viewport, locale, time zone, user agent, light/dark color scheme.
 - Session listing, metadata, closure, idle expiration and concurrent-session limits.
-- Navigation with Playwright wait conditions and configurable timeouts.
-- Page inspection: URL, title, ready state, document metadata, statistics and visible text.
-- Structured interactions: click, fill, type, select, press, scroll and wait.
+- Navigation with Playwright wait conditions, configurable timeouts and an optional post-load settle period (`settleMs`).
+- Page inspection: URL, title, ready state, document metadata, statistics and visible text, plus optional capped DOM collections with `details=true` (links, images, scripts, forms).
+- Page content in two formats: visible text (default) and bounded, sanitized HTML (`format=html`).
+- Network observability: per-session capture of request URL, method, resource type, status, duration, failures and redirects, with filtering and redaction.
+- Console observability: per-session capture of console messages, page errors and uncaught exceptions.
+- Structured interactions: click, fill, type, select, press, scroll and wait (selector-based or timed).
 - Viewport and full-page PNG screenshots stored locally and served through authenticated URLs.
-- Agent tool discovery and strict tool execution.
+- Agent tool discovery and strict tool execution, including observability and inspection tools.
 - API-key authentication, constant-time key comparison, per-client rate limiting and Pino request logs with redaction.
 - SSRF protection at URL validation, request interception and connection time, with DNS pinning and redirect revalidation.
 - Automatic idle-session cleanup, screenshot cleanup and Chromium restart after disconnection.
@@ -82,11 +85,13 @@ The egress proxy is the only network path Chromium uses. Route interception in e
 │   │   ├── egress-proxy.ts        # Loopback HTTP/CONNECT proxy with DNS pinning
 │   │   ├── page-manager.ts        # Context/page creation and request interception
 │   │   ├── session-manager.ts     # In-memory sessions, ownership, cleanup
+│   │   ├── observability.ts       # Per-session network/console capture buffers
 │   │   └── browser-types.ts       # Shared browser and session types
 │   ├── services/
 │   │   ├── navigation.service.ts
 │   │   ├── inspection.service.ts
 │   │   ├── interaction.service.ts
+│   │   ├── observability.service.ts
 │   │   ├── screenshot.service.ts
 │   │   └── playwright-error.ts
 │   ├── routes/
@@ -101,6 +106,7 @@ The egress proxy is the only network path Chromium uses. Route interception in e
 │   ├── schemas/
 │   │   ├── session.schema.ts
 │   │   ├── browser.schema.ts
+│   │   ├── observability.schema.ts
 │   │   └── agent.schema.ts
 │   └── utils/
 │       ├── network-security.ts
@@ -110,7 +116,8 @@ The egress proxy is the only network path Chromium uses. Route interception in e
 │   └── api.test.ts
 ├── scripts/
 │   ├── 404browser.service
-│   └── smoke-test.sh
+│   ├── smoke-test.sh
+│   └── verify-png.mjs             # Screenshot PNG structure verification
 ├── screenshots/                   # Local PNG output (gitignored)
 ├── logs/                          # Reserved for optional external log capture (gitignored)
 ├── .env.example
@@ -210,12 +217,16 @@ Edit `.env`. Never commit it. The server loads `.env` from its working directory
 | `LOG_LEVEL` | No | `info` | `fatal`, `error`, `warn`, `info`, `debug`, `trace` or `silent`. |
 | `RATE_LIMIT_MAX` | No | `120` | Requests per API key per rate-limit window. Unauthenticated requests get separate buckets. |
 | `RATE_LIMIT_WINDOW_MS` | No | `60000` | Rate-limit window in milliseconds. |
-| `CONTENT_MAX_CHARS` | No | `20000` | Maximum visible text characters returned by the content endpoint. |
+| `CONTENT_MAX_CHARS` | No | `20000` | Maximum visible text characters returned by the content endpoint (`format=text`). |
+| `HTML_MAX_CHARS` | No | `100000` | Maximum characters returned by the content endpoint with `format=html`. Range 500–1,000,000. |
+| `NETWORK_BUFFER_CAPACITY` | No | `500` | Per-session network capture buffer size in entries. Range 10–10,000. |
+| `CONSOLE_BUFFER_CAPACITY` | No | `500` | Per-session console capture buffer size in entries. Range 10–10,000. |
+| `MAX_SETTLE_MS` | No | `3000` | Maximum allowed `settleMs` navigation option in milliseconds. Range 0–30,000. |
 | `SCREENSHOT_MAX_BYTES` | No | `5242880` | Maximum PNG size per screenshot (5 MiB default). |
 | `TRUST_PROXY` | No | `false` | Set `true` only when a trusted reverse proxy is the only route to the API. Used for client IP handling. |
 | `CHROMIUM_NO_SANDBOX` | No | `false` | Disables the Chromium sandbox. Leave `false` on a normal Linux host. Use `true` only when the host cannot run Chromium's sandbox. |
 
-Additional fixed safety limits: request bodies are limited to 64 KiB; a full-page screenshot must be at most 16,384 pixels wide, 16,384 pixels high and 40,000,000 pixels in area.
+Additional fixed safety limits: request bodies are limited to 64 KiB; a full-page screenshot must be at most 16,384 pixels wide, 16,384 pixels high and 40,000,000 pixels in area; timed waits accept 1–30,000 ms and are additionally capped by `ACTION_TIMEOUT`; page detail collections are capped at 100 links, 100 images, 100 scripts, 50 forms and 50 inputs per form, with every string limited in length.
 
 Startup validation fails with a clear message when a value is missing or invalid. Error messages contain variable names and rules, not values. API keys are converted to SHA-256 digests during configuration loading; raw keys are not kept in the config object.
 
@@ -425,8 +436,10 @@ All request bodies are JSON with `Content-Type: application/json`. Responses are
 | `GET` | `/v1/sessions/:id` | Yes | Get session metadata. |
 | `DELETE` | `/v1/sessions/:id` | Yes | Close a session and its browser context. |
 | `POST` | `/v1/sessions/:id/navigate` | Yes | Navigate the session page. |
-| `GET` | `/v1/sessions/:id/page` | Yes | Inspect page state and metadata. |
-| `GET` | `/v1/sessions/:id/content` | Yes | Read limited visible page text and metadata. |
+| `GET` | `/v1/sessions/:id/page` | Yes | Inspect page state and metadata (`details=true` adds capped DOM collections). |
+| `GET` | `/v1/sessions/:id/content` | Yes | Read limited visible text (`format=text`, default) or bounded HTML (`format=html`). |
+| `GET` | `/v1/sessions/:id/network` | Yes | Read captured network activity for the session. |
+| `GET` | `/v1/sessions/:id/console` | Yes | Read captured console output for the session. |
 | `POST` | `/v1/sessions/:id/interact` | Yes | Run a structured browser interaction. |
 | `POST` | `/v1/sessions/:id/screenshot` | Yes | Capture a PNG screenshot. |
 | `GET` | `/v1/screenshots/:filename` | Yes | Download a screenshot owned by the caller's key. |
@@ -489,6 +502,8 @@ The body is optional; send `{}` when using defaults. Unknown fields are rejected
 | `timezone` | String | `UTC` | IANA time zone such as `America/New_York`. |
 | `userAgent` | String | Playwright Chromium default | Single line, up to 512 characters. |
 | `colorScheme` | String | `light` | `light` or `dark`. |
+| `captureNetwork` | Boolean | `true` | Record network activity for `GET /v1/sessions/:id/network`. |
+| `captureConsole` | Boolean | `true` | Record console output for `GET /v1/sessions/:id/console`. |
 
 ```bash
 curl -sS -X POST "$BASE_URL/v1/sessions" \
@@ -602,6 +617,7 @@ Closing releases the browser context, frees a session slot and invalidates the s
 | --- | --- | --- | --- |
 | `url` | String | required | `http://` or `https://` URL, up to 2048 characters. |
 | `waitUntil` | String | `domcontentloaded` | `load`, `domcontentloaded`, `networkidle` or `commit`. |
+| `settleMs` | Integer | `0` | Wait this many milliseconds after the navigation condition completes, for late XHRs and SPA rendering. Capped at `MAX_SETTLE_MS` (default 3000); larger values return `400 INVALID_REQUEST` before any navigation. |
 
 ```bash
 curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/navigate" \
@@ -662,6 +678,61 @@ curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/page" \
 
 `metadata.metaTags` contains at most 50 entries with content limited to 1000 characters. `metadata.description` prefers a standard description meta tag and otherwise `og:description`.
 
+#### Detailed page inspection
+
+Add `details=true` to include capped, structured DOM collections:
+
+```bash
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/page?details=true" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+The response adds a `details` object to `data`:
+
+```json
+{
+  "success": true,
+  "data": {
+    "url": "https://example.com/",
+    "title": "Example Domain",
+    "metadata": { "...": "same as the default response" },
+    "stats": { "...": "same as the default response" },
+    "details": {
+      "documentUrl": "https://example.com/",
+      "title": "Example Domain",
+      "canonicalUrl": null,
+      "description": null,
+      "language": null,
+      "viewport": { "width": 1365, "height": 768 },
+      "readyState": "complete",
+      "scrollWidth": 1365,
+      "scrollHeight": 768,
+      "links": [
+        { "text": "More information...", "href": "https://www.iana.org/domains/example", "target": null }
+      ],
+      "images": [
+        { "src": "https://example.com/logo.png", "alt": "Example logo", "naturalWidth": 256, "naturalHeight": 96 }
+      ],
+      "scripts": [
+        { "src": "https://example.com/app.js", "type": "text/javascript", "inline": false },
+        { "src": null, "type": null, "inline": true }
+      ],
+      "forms": [
+        {
+          "action": "https://example.com/search",
+          "method": "get",
+          "inputs": [
+            { "name": "q", "type": "search", "placeholder": "Search" }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+Limits: 100 links, 100 images, 100 scripts, 50 forms and 50 inputs per form. All strings are length-capped and `null` when the attribute is missing. Only input **metadata** is collected — names, types and placeholders. Input **values**, passwords, authentication tokens and other user-entered data are never collected. This is not a full DOM serialization endpoint.
+
 ### Read page content
 
 `GET /v1/sessions/:id/content`
@@ -691,6 +762,146 @@ curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/content" \
 
 `text` is rendered, visible text from `document.body.innerText`, with repeated blank lines collapsed. It is cut to `CONTENT_MAX_CHARS`; `truncated` is `true` when text was removed. `characters` is the returned length and `totalCharacters` is the normalized length before truncation.
 
+#### HTML format
+
+`GET /v1/sessions/:id/content?format=html`
+
+```bash
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/content?format=html" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+```json
+{
+  "success": true,
+  "data": {
+    "url": "https://example.com/",
+    "title": "Example Domain",
+    "description": null,
+    "language": null,
+    "canonical": null,
+    "html": "<html><head>...</head><body>...</body></html>",
+    "totalCharacters": 4521,
+    "truncated": true,
+    "maxCharacters": 100000,
+    "format": "html"
+  }
+}
+```
+
+Before serialization, the document is cloned and sanitized: all `<script>` elements are removed (script code is not content and frequently embeds tokens), and form field values — `value`, `checked`, `selected` attributes and `<textarea>` contents — are stripped. `totalCharacters` is the size of the sanitized document before truncation; `html` is cut to `HTML_MAX_CHARS` and `truncated` reports whether anything was removed.
+
+**The returned HTML is untrusted page content.** Never parse or execute it as markup in a trusted context; sanitize it again on the client side if you must render it. The endpoint stays read-only: no scripts run, no page evaluation is exposed, and no filesystem or arbitrary JavaScript access exists.
+
+### Network activity
+
+`GET /v1/sessions/:id/network` — captured browser network activity for the session.
+
+Network capture is enabled by default (`captureNetwork: true` at session creation) and uses Playwright's passive request lifecycle events, so it never blocks page execution.
+
+| Query parameter | Type | Notes |
+| --- | --- | --- |
+| `type` | Comma list | Resource types: `document`, `stylesheet`, `script`, `image`, `font`, `xhr`, `fetch`, `media`, `websocket`, `other`. |
+| `method` | Comma list | HTTP methods, case-insensitive, e.g. `method=get,post`. |
+| `status` | Comma list | HTTP status codes, e.g. `status=200,404`. |
+| `failed` | `true`/`false` | Only failed (or only non-failed) requests. |
+| `limit` | Integer | Maximum entries to return, 1–1000. |
+| `since` | Integer | Only entries with `timestamp` strictly greater than this epoch-milliseconds value. |
+| `clear` | `true`/`false` | `true` returns the current entries one last time and then empties the buffer. |
+
+```bash
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/network?type=xhr,fetch&limit=100" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+```json
+{
+  "success": true,
+  "data": {
+    "sessionId": "3f0c8a1e-5d65-4f6e-9a5e-6a3c2b1d9f00",
+    "count": 2,
+    "total": 2,
+    "requests": [
+      {
+        "id": "b9c1d2e3-4f5a-6b7c-8d9e-0f1a2b3c4d5e",
+        "url": "https://api.example.com/v1/feed",
+        "method": "GET",
+        "resourceType": "fetch",
+        "timestamp": 1730000000000,
+        "status": 200,
+        "statusText": "OK",
+        "responseAt": 1730000000142,
+        "durationMs": 142,
+        "failed": false,
+        "failureReason": null,
+        "redirected": false,
+        "redirectUrl": null
+      }
+    ],
+    "truncated": false,
+    "cleared": false
+  }
+}
+```
+
+Semantics and limits:
+
+- Each record has a unique `id`; requests and responses are joined by Playwright's request object, so there are no duplicate records for one request.
+- Requests that never receive a response keep `status: null` and `durationMs: null`.
+- Redirects: the redirect hop keeps `status` 3xx, `redirected: true` and `redirectUrl` set to the (redacted) `Location` target; the browser then records the followed request as its own entry.
+- `total` counts entries matching the filters before `limit` is applied; `truncated` is `true` when `limit` removed entries.
+- The buffer is bounded (`NETWORK_BUFFER_CAPACITY`, default 500). When full, the oldest entries are dropped first. `total` and `truncated` still reflect the buffer, so dropped history is not silently hidden: an entry dropped by capacity is simply no longer present.
+- Requests that the egress proxy blocked never appear, because they never reach the network layer; blocked navigation attempts are reported by the navigate endpoint itself.
+
+**Never captured:** cookies, authorization headers, API keys, request bodies and response bodies. URLs are redacted before storage: query parameters with sensitive names (`token`, `access_token`, `api_key`, `password`, `session`, signatures and similar) are replaced with `REDACTED`, and embedded credentials in the URL are removed. Response-body interception and unrestricted traffic dumping are intentionally not implemented.
+
+With `captureNetwork: false` the endpoint returns an empty result (`count: 0`) instead of an error, so scripts do not need to branch on session options.
+
+### Console output
+
+`GET /v1/sessions/:id/console` — captured console messages, page errors and uncaught exceptions.
+
+Console capture is enabled by default (`captureConsole: true` at session creation) and is passive: it never interferes with the page.
+
+| Query parameter | Type | Notes |
+| --- | --- | --- |
+| `level` | Comma list | Levels: `log`, `info`, `warn`, `error`, `debug`, `pageerror`. |
+| `limit` | Integer | Maximum entries to return, 1–1000. |
+| `since` | Integer | Only entries with `timestamp` strictly greater than this epoch-milliseconds value. |
+| `clear` | `true`/`false` | `true` returns the current entries one last time and then empties the buffer. |
+
+```bash
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/console?level=error,warn&limit=50" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+```json
+{
+  "success": true,
+  "data": {
+    "sessionId": "3f0c8a1e-5d65-4f6e-9a5e-6a3c2b1d9f00",
+    "count": 2,
+    "total": 2,
+    "entries": [
+      {
+        "id": "c1d2e3f4-a5b6-7c8d-9e0f-1a2b3c4d5e6f",
+        "level": "error",
+        "text": "Failed to fetch",
+        "timestamp": 1730000000000,
+        "url": "https://example.com/",
+        "stack": null
+      }
+    ],
+    "truncated": false,
+    "cleared": false
+  }
+}
+```
+
+`pageerror` entries are uncaught JavaScript exceptions; `stack` is included when Playwright provides one, with sensitive query parameters redacted. Message text is length-capped. The buffer is bounded (`CONSOLE_BUFFER_CAPACITY`, default 500, oldest entries dropped). With `captureConsole: false` the endpoint returns an empty result.
+
+Both observability endpoints enforce session ownership: a key that did not create the session receives `404 SESSION_NOT_FOUND`, and buffers are strictly per-session — sessions never see each other's network or console history.
+
 ### Interact
 
 `POST /v1/sessions/:id/interact`
@@ -703,7 +914,7 @@ curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/content" \
 | `select` | `selector`, `values` | Select one or more option values in a `<select>`. |
 | `press` | `key`, optional `selector` | Press a keyboard key on the element, or on the page when no selector is given. |
 | `scroll` | optional `selector`, `deltaX`, `deltaY` | Scroll the element into view, or scroll the window by `deltaX` / `deltaY` (default `deltaY` is 600). |
-| `wait` | `selector`, optional `state` | Wait for `attached`, `detached`, `visible` (default) or `hidden`. |
+| `wait` | `selector`, optional `state` — or `duration` | Either wait for an element (`attached`, `detached`, `visible` (default) or `hidden`) or a timed wait. `duration` is an integer 1–30,000 ms and must not exceed `ACTION_TIMEOUT`; `selector` and `duration` are mutually exclusive and exactly one is required. |
 
 Unknown actions and extra fields are rejected. There is no JavaScript evaluation action. Each action uses `ACTION_TIMEOUT`. A selector that matches multiple elements returns `INTERACTION_FAILED`.
 
@@ -726,7 +937,7 @@ curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/interact" \
 }
 ```
 
-Other actions add relevant fields: `selected` for `select`, `key` for `press`, `state` for `wait`, and `scrollX` / `scrollY` for `scroll`.
+Other actions add relevant fields: `selected` for `select`, `key` for `press`, `state` for `wait` (selector-based), `duration` and `elapsedMs` for a timed wait (the actual elapsed milliseconds), and `scrollX` / `scrollY` for `scroll`. A timed wait does not run page JavaScript; it is a plain server-side timer that also rejects early if the page closes.
 
 ```bash
 # Click
@@ -743,6 +954,11 @@ curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/interact" \
 curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/interact" \
   -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
   -d '{"action":"wait","selector":"#bottom","state":"visible"}'
+
+# Timed wait for late XHR or SPA rendering, no selector needed
+curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/interact" \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"action":"wait","duration":2000}'
 
 curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/interact" \
   -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
@@ -869,6 +1085,10 @@ curl -sS -X POST "$BASE_URL/v1/agent/execute" \
 | `browser_create_session` | Not allowed | Optional `viewport`, `locale`, `timezone`, `userAgent`, `colorScheme` (same as `POST /v1/sessions`) | Session metadata `{ id, status, createdAt, lastActivityAt }` |
 | `browser_navigate` | Required | `url`, optional `waitUntil` | `{ url, title, status }` |
 | `browser_inspect` | Required | None | `{ page, content }` — the page and content objects from the inspection endpoints |
+| `browser_get_network` | Required | Optional `type` (comma list), `method` (comma list), `failed`, `limit` (1–1000), `clear` | Network log result: `{ sessionId, count, total, requests, truncated, cleared }` |
+| `browser_get_console` | Required | Optional `level` (comma list), `limit` (1–1000), `clear` | Console log result: `{ sessionId, count, total, entries, truncated, cleared }` |
+| `browser_inspect_details` | Required | None | Page inspection result with a `details` object (capped links, images, scripts, forms) |
+| `browser_get_html` | Required | None | `{ html, totalCharacters, truncated, maxCharacters, format }` — bounded, sanitized, untrusted page HTML |
 | `browser_click` | Required | `selector` | Interaction result for a click |
 | `browser_fill` | Required | `selector`, `value` | Interaction result for a fill |
 | `browser_screenshot` | Required | Optional `fullPage`, `type: "png"` | `{ screenshot: { url, filename, width, height, sizeBytes, fullPage, createdAt } }` |
@@ -888,6 +1108,27 @@ curl -sS -X POST "$BASE_URL/v1/agent/execute" \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"sessionId\":\"$SESSION_ID\",\"tool\":\"browser_inspect\",\"arguments\":{}}"
+
+# Observability tools: network activity, console output, DOM details, HTML
+curl -sS -X POST "$BASE_URL/v1/agent/execute" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"sessionId\":\"$SESSION_ID\",\"tool\":\"browser_get_network\",\"arguments\":{\"type\":\"xhr,fetch\",\"limit\":\"50\"}}"
+
+curl -sS -X POST "$BASE_URL/v1/agent/execute" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"sessionId\":\"$SESSION_ID\",\"tool\":\"browser_get_console\",\"arguments\":{\"level\":\"error\"}}"
+
+curl -sS -X POST "$BASE_URL/v1/agent/execute" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"sessionId\":\"$SESSION_ID\",\"tool\":\"browser_inspect_details\",\"arguments\":{}}"
+
+curl -sS -X POST "$BASE_URL/v1/agent/execute" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"sessionId\":\"$SESSION_ID\",\"tool\":\"browser_get_html\",\"arguments\":{}}"
 
 # Fill an input, click a button, take a screenshot and close the session
 curl -sS -X POST "$BASE_URL/v1/agent/execute" \
@@ -976,7 +1217,11 @@ For defense in depth, add provider or host firewall rules so the service cannot 
 
 ### Resource protection
 
-- `MAX_SESSIONS`, idle timeout, navigation/action timeouts, request body limit, content limit, screenshot byte limit and full-page dimension/area limits.
+- `MAX_SESSIONS`, idle timeout, navigation/action timeouts, request body limit, text/HTML content limits, screenshot byte limit and full-page dimension/area limits.
+- Network and console capture use bounded per-session buffers (`NETWORK_BUFFER_CAPACITY`, `CONSOLE_BUFFER_CAPACITY`). Listeners are removed when a session closes, so closed sessions do not leak handlers or buffers.
+- Sensitive URL query parameters are redacted before storage in the observability buffers and before any URL is returned or logged; URLs with embedded credentials are rejected at navigation time.
+- Observability never captures cookies, authorization headers, API keys, request bodies or response bodies.
+- Detailed page inspection returns input metadata only — names, types and placeholders — never values, passwords or tokens. The HTML format strips `<script>` elements and all form field values, and is documented as untrusted content.
 - Screenshot filenames are server-generated; downloads require authentication and ownership. Files older than `SCREENSHOT_MAX_AGE` are deleted automatically.
 - Rate limiting per API key and separate buckets for unauthenticated traffic.
 - Pino redacts `authorization`, `cookie` and `set-cookie` headers. Request bodies and API keys are not logged.
@@ -1001,8 +1246,15 @@ The suite covers:
 - Session creation, listing, ownership isolation, concurrent limits and closure.
 - Session isolation using per-context local storage.
 - Navigation, local redirects, page/content inspection and text truncation.
-- All interaction actions: fill, type, select, press, click, scroll, wait.
+- Network observability: fetch requests, failed requests, HTTP errors, redirects, XHR/fetch filtering, limits, buffer capacity, clearing, URL redaction and session isolation.
+- Console observability: errors, warnings, info, uncaught page exceptions, filtering, clearing, buffer limits and session isolation.
+- Detailed page inspection: links, images, inline and external scripts, forms, input metadata, missing attributes, collection limits and sensitive-input protection.
+- HTML content format: sanitized output, size limits, truncation metadata and value stripping; text-format backward compatibility.
+- Timed waits and `settleMs`: valid durations, invalid durations, maximum enforcement, selector-wait compatibility and timeout behavior.
+- All interaction actions: fill, type, select, press, click, scroll, wait (selector and timed).
 - Screenshot creation, authenticated download, ownership checks and automatic expiry.
+- Agent observability tools (`browser_get_network`, `browser_get_console`, `browser_inspect_details`, `browser_get_html`) with ownership checks and strict arguments.
+- PNG screenshot structure verification with `scripts/verify-png.mjs`.
 - Agent tool discovery, strict argument validation, execution and close.
 - Idle session cleanup with a short test timeout.
 - Real browser disconnection, session invalidation and automatic restart.
@@ -1019,6 +1271,16 @@ API_KEY="your-real-api-key" BASE_URL="http://127.0.0.1:3000" ./scripts/smoke-tes
 ```
 
 The script checks `/health`, authenticated metrics, session creation, navigation to `https://example.com` (override with `TARGET_URL`), page and content inspection, screenshot capture and download, agent tool discovery, agent navigation and agent session closure. It prints JSON responses and exits non-zero on failure.
+
+### Screenshot PNG verification
+
+`scripts/verify-png.mjs` verifies PNG files produced by the screenshot pipeline against the PNG specification without any new dependency: it parses the 8-byte signature, walks the chunk structure, validates every CRC, checks the IHDR fields (bit depth, color type, compression, filter and interlacing), decompresses the IDAT stream with Node's `zlib`, and checks the decompressed size against `width × height × bytesPerPixel`:
+
+```bash
+node scripts/verify-png.mjs screenshots/*.png
+```
+
+A V1.1 investigation of Playwright/Chromium screenshots found them standard-compliant: 8-bit RGB (color type 2), non-interlaced, valid chunk order and CRCs, and zlib streams that decode exactly with Node's `zlib` and render in Chromium. The tool that reported decode failures was therefore the problem, not 404Browser; the screenshot pipeline was left unchanged. If a downstream tool cannot decode a 404Browser PNG, check whether it rejects color type 2 (truecolor, no alpha) or lacks a complete zlib implementation.
 
 ### Manual curl walkthrough
 
@@ -1048,7 +1310,13 @@ curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/navigate" \
 
 # 6. Inspect the page and read limited content
 curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/page" -H "Authorization: Bearer $API_KEY"
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/page?details=true" -H "Authorization: Bearer $API_KEY"
 curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/content" -H "Authorization: Bearer $API_KEY"
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/content?format=html" -H "Authorization: Bearer $API_KEY"
+
+# 6b. Observe network activity and console output
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/network?type=xhr,fetch&limit=50" -H "Authorization: Bearer $API_KEY"
+curl -sS "$BASE_URL/v1/sessions/$SESSION_ID/console?level=error,warn" -H "Authorization: Bearer $API_KEY"
 
 # 7. Interact: example.com has a link; the automated suite covers fill/type/select/scroll/wait
 curl -sS -X POST "$BASE_URL/v1/sessions/$SESSION_ID/interact" \
@@ -1141,6 +1409,11 @@ Install the browser and system dependencies first. Root containers and build san
 - One shared Chromium process per 404Browser instance; no distributed workers or horizontal session sharing.
 - Sessions and screenshot ownership records are in memory. A restart ends sessions and removes the download mapping for old screenshots.
 - One tracked page per session. Popups are closed; multiple-tab automation is not supported.
+- Network capture observes requests at the browser level. Requests blocked by the session interceptor or the egress proxy never appear in the network log — they are reported through navigation errors instead. Upstream connection failures surface as synthetic `502` responses from the loopback proxy, so `failed: true` records mostly originate from client-side aborts. WebSocket frames are not captured; only the handshake request appears with resource type `websocket`.
+- Console capture records page-level console output and uncaught exceptions. Console output from workers, service workers or browser extensions is not captured.
+- The HTML format strips `<script>` elements and form values, but cannot sanitize every possible secret a page embeds in markup (for example text nodes). Treat returned HTML as untrusted.
+- `details=true` collections are capped; on very large pages, later links, images, scripts or forms are simply absent from the response.
+- Timed waits and `settleMs` are bounded server-side timers; they do not run page JavaScript and cannot wait on arbitrary page conditions.
 - Downloads, file uploads, PDF generation, JavaScript evaluation and arbitrary custom scripts are not supported. Plain WebSocket automation is not part of V1.
 - Only HTTP and HTTPS navigation is allowed. Private, loopback and internal destinations are always blocked in production.
 - `waitUntil: "networkidle"` can time out on pages with long-lived connections.

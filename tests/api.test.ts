@@ -73,6 +73,55 @@ const COUNTER_HTML = `<!doctype html><html lang="en"><head><title>Counter Page</
 
 const SECRET_HTML = `<!doctype html><html><head><title>Internal Secret</title></head><body><p>Internal secret data.</p></body></html>`;
 
+const OBSERVABILITY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Observability Test Page</title>
+  <meta name="description" content="A page that emits network activity and console output.">
+</head>
+<body>
+  <h1>Observability</h1>
+  <p id="status">idle</p>
+  <img src="/logo.png" alt="Test logo">
+  <a href="/test-page" target="_self">Test link</a>
+  <a href="https://example.org/external">External link</a>
+  <form action="/submit" method="post">
+    <input name="email" type="email" placeholder="Email address">
+    <input name="password" type="password" placeholder="Password">
+    <input name="query" type="text" placeholder="Search query">
+  </form>
+  <script src="/app.js"></script>
+  <script>console.log("structured log line");</script>
+  <script>
+    // Network requests with sensitive query parameters.
+    fetch("/api/feed?token=SECRET_TOKEN_VALUE&page=2").then(
+      (response) => response.text().then((text) => { document.getElementById("status").textContent = text; }),
+      () => { document.getElementById("status").textContent = "feed failed"; },
+    );
+    // Aborted fetch: the browser cancels the request, which surfaces as a
+    // requestfailed event (the egress proxy converts upstream errors into
+    // HTTP 502 responses, so client-side aborts are the reliable failure path).
+    const abortController = new AbortController();
+    fetch("/api/fail", { signal: abortController.signal }).catch(() => { console.error("request to /api/fail failed"); });
+    abortController.abort();
+    fetch("/api/notfound").then(
+      (response) => console.info("status " + response.status),
+      () => undefined,
+    );
+    setTimeout(() => { console.warn("late warning"); }, 300);
+    setTimeout(() => { throw new Error("uncaught page error from observability page"); }, 400);
+  </script>
+</body>
+</html>`;
+
+const SLOW_CONSOLE_HTML = `<!doctype html><html><head><title>Console Flood</title></head><body><div id="out"></div>
+<script>
+  for (let index = 0; index < 30; index += 1) {
+    console.log("flood line " + index);
+  }
+</script></body></html>`;
+
 type JsonRecord = Record<string, any>;
 
 interface CallOptions {
@@ -93,6 +142,30 @@ interface SessionSummary {
   status: string;
   createdAt: number;
   lastActivityAt: number;
+}
+
+interface NetworkRecord {
+  id: string;
+  url: string;
+  method: string;
+  resourceType: string;
+  status: number | null;
+  statusText: string | null;
+  failed: boolean;
+  failureReason: string | null;
+  redirected: boolean;
+  redirectUrl: string | null;
+  durationMs: number | null;
+  timestamp: number;
+}
+
+interface ConsoleRecord {
+  id: string;
+  level: string;
+  text: string;
+  timestamp: number;
+  url: string;
+  stack: string | null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -168,6 +241,45 @@ test("404Browser V1 API integration", async (t) => {
         response.writeHead(302, { Location: "/test-page", "Cache-Control": "no-store" });
         response.end();
         break;
+      case "/observability":
+        sendHtml(200, OBSERVABILITY_HTML);
+        break;
+      case "/observability-redirect":
+        response.writeHead(302, { Location: "/observability", "Cache-Control": "no-store" });
+        response.end();
+        break;
+      case "/console-flood":
+        sendHtml(200, SLOW_CONSOLE_HTML);
+        break;
+      case "/api/feed":
+        response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        response.end(JSON.stringify({ items: ["one", "two", "three"] }));
+        break;
+      case "/api/fail":
+        // Destroy the socket so the browser sees a network failure.
+        response.destroy();
+        return;
+      case "/api/notfound":
+        response.writeHead(404, { "Content-Type": "text/plain" });
+        response.end("missing");
+        break;
+      case "/api/slow":
+        setTimeout(() => {
+          response.writeHead(200, { "Content-Type": "text/plain" });
+          response.end("slow done");
+        }, 500);
+        break;
+      case "/logo.png":
+        response.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(1),
+        });
+        response.end("x");
+        break;
+      case "/app.js":
+        response.writeHead(200, { "Content-Type": "application/javascript" });
+        response.end("// external script");
+        break;
       case "/secret":
         fixtureCounts.secret += 1;
         sendHtml(200, SECRET_HTML);
@@ -204,6 +316,7 @@ test("404Browser V1 API integration", async (t) => {
       RATE_LIMIT_MAX: "5000",
       RATE_LIMIT_WINDOW_MS: "60000",
       CONTENT_MAX_CHARS: "500",
+      HTML_MAX_CHARS: "2000",
       CHROMIUM_NO_SANDBOX: "false",
     };
 
@@ -593,6 +706,10 @@ test("404Browser V1 API integration", async (t) => {
           "browser_create_session",
           "browser_navigate",
           "browser_inspect",
+          "browser_get_network",
+          "browser_get_console",
+          "browser_inspect_details",
+          "browser_get_html",
           "browser_click",
           "browser_fill",
           "browser_screenshot",
@@ -707,7 +824,699 @@ test("404Browser V1 API integration", async (t) => {
       assert.equal(closeAgain.json.error.code, "SESSION_NOT_FOUND");
     });
 
-    await t.test("11. maximum concurrent session limit is enforced", async () => {
+    await t.test("11. network observability captures, filters and redacts requests", async () => {
+      const sid = (await createSession(main!)).id;
+      const navigate = await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability` },
+      });
+      assert.equal(navigate.statusCode, 200, JSON.stringify(navigate.json));
+
+      // Wait until the fetch-based network requests and the late console
+      // entries have landed.
+      let network: NetworkRecord[] = [];
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sid}/network`, { key: KEY_A });
+        network = response.json.data?.requests ?? [];
+        // Wait until the interesting records exist AND have terminated: the
+        // feed request has a 200 response and the aborted fetch is marked failed.
+        const feedReady = network.some(
+          (entry) => entry.url.includes("/api/feed") && entry.status === 200 && entry.statusText !== null,
+        );
+        const failReady = network.some((entry) => entry.url.includes("/api/fail") && entry.failed === true);
+        const notFoundReady = network.some(
+          (entry) => entry.url.includes("/api/notfound") && entry.status === 404,
+        );
+        return network.length >= 6 && feedReady && failReady && notFoundReady;
+      }, 10_000, 200);
+      assert.ok(
+        network.some((entry) => entry.url.includes("/api/feed") && entry.status === 200),
+        `expected /api/feed record with status 200, got ${JSON.stringify(network)}`,
+      );
+      assert.ok(
+        network.some((entry) => entry.url.includes("/api/fail") && entry.failed === true),
+        `expected failed /api/fail record, got ${JSON.stringify(network)}`,
+      );
+      assert.ok(
+        network.some((entry) => entry.url.includes("/api/notfound") && entry.status === 404),
+        `expected /api/notfound 404 record, got ${JSON.stringify(network)}`,
+      );
+
+      const feed = network.find((entry) => entry.url.includes("/api/feed"));
+      assert.ok(feed, "expected /api/feed record");
+      assert.equal(feed!.method, "GET");
+      assert.equal(feed!.resourceType, "fetch");
+      assert.equal(feed!.failed, false);
+      assert.equal(feed!.status, 200);
+      assert.equal(feed!.statusText, "OK");
+      assert.ok(typeof feed!.durationMs === "number");
+      assert.ok(typeof feed!.timestamp === "number");
+      assert.ok(feed!.id.length > 0);
+      // Sensitive query parameter must be redacted; harmless ones survive.
+      assert.ok(!feed!.url.includes("SECRET_TOKEN_VALUE"), feed!.url);
+      assert.ok(feed!.url.includes("token=REDACTED"), feed!.url);
+      assert.ok(feed!.url.includes("page=2"), feed!.url);
+
+      const notfound = network.find((entry) => entry.url.includes("/api/notfound"));
+      assert.ok(notfound, "expected /api/notfound record");
+      assert.equal(notfound!.status, 404);
+      assert.equal(notfound!.failed, false);
+      assert.equal(typeof notfound!.statusText, "string");
+
+      const failed = network.find((entry) => entry.url.includes("/api/fail"));
+      assert.ok(failed, "expected /api/fail record");
+      assert.equal(failed!.failed, true);
+      assert.equal(failed!.status, null);
+      assert.ok(typeof failed!.failureReason === "string");
+      assert.ok(failed!.failureReason!.length > 0);
+
+      // Filtering by type: fetch requests only.
+      const fetchOnly = await call(main!, "GET", `/v1/sessions/${sid}/network?type=fetch&limit=100`, { key: KEY_A });
+      assert.equal(fetchOnly.statusCode, 200);
+      const fetchRecords = fetchOnly.json.data.requests as NetworkRecord[];
+      assert.ok(fetchRecords.length >= 3);
+      assert.ok(fetchRecords.every((entry) => entry.resourceType === "fetch"));
+      assert.ok(!fetchRecords.some((entry) => entry.resourceType === "document"));
+      assert.equal(fetchOnly.json.data.truncated, false);
+      assert.equal(fetchOnly.json.data.count, fetchRecords.length);
+      assert.equal(fetchOnly.json.data.sessionId, sid);
+
+      // Filter by method.
+      const methodFilter = await call(main!, "GET", `/v1/sessions/${sid}/network?method=get&limit=100`, { key: KEY_A });
+      assert.equal(methodFilter.statusCode, 200);
+      assert.ok((methodFilter.json.data.requests as NetworkRecord[]).length >= 3);
+      const postFilter = await call(main!, "GET", `/v1/sessions/${sid}/network?method=post&limit=100`, { key: KEY_A });
+      assert.equal(postFilter.statusCode, 200);
+      assert.equal((postFilter.json.data.requests as NetworkRecord[]).length, 0);
+
+      // Filter by status.
+      const statusFilter = await call(main!, "GET", `/v1/sessions/${sid}/network?status=404&limit=100`, { key: KEY_A });
+      const statusRecords = statusFilter.json.data.requests as NetworkRecord[];
+      assert.equal(statusRecords.length, 1);
+      assert.ok(statusRecords[0]!.url.includes("/api/notfound"));
+
+      // Filter failed requests.
+      const failedFilter = await call(main!, "GET", `/v1/sessions/${sid}/network?failed=true&limit=100`, { key: KEY_A });
+      const failedRecords = failedFilter.json.data.requests as NetworkRecord[];
+      assert.equal(failedRecords.length, 1);
+      assert.equal(failedRecords[0]!.failed, true);
+
+      // Limit truncates.
+      const limited = await call(main!, "GET", `/v1/sessions/${sid}/network?limit=2`, { key: KEY_A });
+      assert.equal((limited.json.data.requests as NetworkRecord[]).length, 2);
+      assert.equal(limited.json.data.truncated, true);
+
+      // since filter: future timestamp returns nothing.
+      const future = await call(main!, "GET", `/v1/sessions/${sid}/network?since=${Date.now() + 60_000}`, { key: KEY_A });
+      assert.equal((future.json.data.requests as NetworkRecord[]).length, 0);
+
+      // Clear drains: requests are returned one final time, then removed.
+      const cleared = await call(main!, "GET", `/v1/sessions/${sid}/network?clear=true`, { key: KEY_A });
+      assert.equal(cleared.json.data.cleared, true);
+      assert.ok((cleared.json.data.requests as NetworkRecord[]).length > 0);
+      const afterClear = await call(main!, "GET", `/v1/sessions/${sid}/network`, { key: KEY_A });
+      assert.equal((afterClear.json.data.requests as NetworkRecord[]).length, 0);
+
+      // Session isolation: a second session sees none of the first session's requests.
+      const sidB = (await createSession(main!)).id;
+      const other = await call(main!, "GET", `/v1/sessions/${sidB}/network`, { key: KEY_A });
+      assert.equal((other.json.data.requests as NetworkRecord[]).length, 0);
+      assert.equal(other.json.data.sessionId, sidB);
+
+      // KEY_B cannot read KEY_A's network log.
+      const foreign = await call(main!, "GET", `/v1/sessions/${sid}/network`, { key: KEY_B });
+      assert.equal(foreign.statusCode, 404);
+      assert.equal(foreign.json.error.code, "SESSION_NOT_FOUND");
+
+      // Invalid query parameters are rejected.
+      const badType = await call(main!, "GET", `/v1/sessions/${sid}/network?type=bogus`, { key: KEY_A });
+      assert.equal(badType.statusCode, 400);
+      assert.equal(badType.json.error.code, "VALIDATION_ERROR");
+      const badFailed = await call(main!, "GET", `/v1/sessions/${sid}/network?failed=maybe`, { key: KEY_A });
+      assert.equal(badFailed.statusCode, 400);
+
+      // Free the isolation session before the redirect check (max 2 sessions).
+      await call(main!, "DELETE", `/v1/sessions/${sidB}`, { key: KEY_A });
+
+      // Redirects: the 3xx hop is marked redirected with the destination.
+      const sidR = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sidR}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability-redirect` },
+      });
+      let redirectLog: NetworkRecord[] = [];
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sidR}/network`, { key: KEY_A });
+        redirectLog = response.json.data?.requests ?? [];
+        return redirectLog.length >= 2;
+      }, 10_000, 200);
+      const redirectedHop = redirectLog.find((entry) => entry.redirected === true);
+      assert.ok(redirectedHop, `expected a redirected hop, got ${JSON.stringify(redirectLog)}`);
+      assert.ok(redirectedHop!.redirectUrl!.includes("/observability"));
+      assert.equal(redirectedHop!.status, 302);
+      // No other record should claim a redirect.
+      assert.equal(redirectLog.filter((entry) => entry.redirected === true).length, 1);
+
+      await call(main!, "DELETE", `/v1/sessions/${sid}`, { key: KEY_A });
+      await call(main!, "DELETE", `/v1/sessions/${sidR}`, { key: KEY_A });
+    });
+
+    await t.test("12. console observability captures messages, page errors and exceptions", async () => {
+      const sid = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability` },
+      });
+
+      let entries: ConsoleRecord[] = [];
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sid}/console`, { key: KEY_A });
+        entries = response.json.data?.entries ?? [];
+        return entries.length >= 5;
+      }, 10_000, 200);
+      assert.ok(entries.length >= 5, `expected >= 5 console entries, got ${entries.length}`);
+
+      // Uncaught exceptions are recorded with the dedicated "pageerror" level
+      // so clients can filter them apart from console.error output.
+      const errorEntry = entries.find(
+        (entry) => entry.level === "pageerror" && entry.text.includes("uncaught page error"),
+      );
+      assert.ok(errorEntry, JSON.stringify(entries));
+      assert.equal(errorEntry!.url, `${baseUrl}/observability`);
+      assert.ok(typeof errorEntry!.timestamp === "number");
+      assert.ok(errorEntry!.id.length > 0);
+      // The thrown Error produces a stack trace on the pageerror entry.
+      assert.ok(typeof errorEntry!.stack === "string");
+      assert.ok(errorEntry!.stack!.length > 0);
+
+      const fetchError = entries.find((entry) => entry.text.includes("request to /api/fail failed"));
+      assert.ok(fetchError, JSON.stringify(entries));
+      assert.equal(fetchError!.level, "error");
+
+      const warn = entries.find((entry) => entry.level === "warn" && entry.text.includes("late warning"));
+      assert.ok(warn, JSON.stringify(entries));
+
+      const info = entries.find((entry) => entry.level === "info" && entry.text.includes("status 404"));
+      assert.ok(info, JSON.stringify(entries));
+
+      const structured = entries.find((entry) => entry.level === "log" && entry.text.includes("structured log line"));
+      assert.ok(structured, JSON.stringify(entries));
+
+      // Level filter.
+      const errorsOnly = await call(main!, "GET", `/v1/sessions/${sid}/console?level=error`, { key: KEY_A });
+      const errorList = errorsOnly.json.data.entries as ConsoleRecord[];
+      assert.ok(errorList.length >= 2);
+      assert.ok(errorList.every((entry) => entry.level === "error"));
+
+      // Level filter with multiple values.
+      const mixed = await call(main!, "GET", `/v1/sessions/${sid}/console?level=warn,info`, { key: KEY_A });
+      const mixedList = mixed.json.data.entries as ConsoleRecord[];
+      assert.ok(mixedList.length >= 2);
+      assert.ok(mixedList.every((entry) => entry.level === "warn" || entry.level === "info"));
+
+      // Limit truncates.
+      const limited = await call(main!, "GET", `/v1/sessions/${sid}/console?limit=1`, { key: KEY_A });
+      assert.equal((limited.json.data.entries as ConsoleRecord[]).length, 1);
+      assert.equal(limited.json.data.truncated, true);
+
+      // since filter: future timestamp returns nothing.
+      const future = await call(main!, "GET", `/v1/sessions/${sid}/console?since=${Date.now() + 60_000}`, { key: KEY_A });
+      assert.equal((future.json.data.entries as ConsoleRecord[]).length, 0);
+
+      // Clear drains: entries are returned one final time, then removed.
+      const beforeClear = await call(main!, "GET", `/v1/sessions/${sid}/console`, { key: KEY_A });
+      const cleared = await call(main!, "GET", `/v1/sessions/${sid}/console?clear=true`, { key: KEY_A });
+      assert.equal(cleared.json.data.cleared, true);
+      assert.equal((cleared.json.data.entries as ConsoleRecord[]).length, (beforeClear.json.data.entries as ConsoleRecord[]).length);
+      const afterClear = await call(main!, "GET", `/v1/sessions/${sid}/console`, { key: KEY_A });
+      assert.equal((afterClear.json.data.entries as ConsoleRecord[]).length, 0);
+
+      // Isolation: a second session has an empty console.
+      const sidB = (await createSession(main!)).id;
+      const other = await call(main!, "GET", `/v1/sessions/${sidB}/console`, { key: KEY_A });
+      assert.equal((other.json.data.entries as ConsoleRecord[]).length, 0);
+
+      // KEY_B cannot read KEY_A's console log.
+      const foreign = await call(main!, "GET", `/v1/sessions/${sid}/console`, { key: KEY_B });
+      assert.equal(foreign.statusCode, 404);
+      assert.equal(foreign.json.error.code, "SESSION_NOT_FOUND");
+
+      // Invalid level is rejected.
+      const badLevel = await call(main!, "GET", `/v1/sessions/${sid}/console?level=bogus`, { key: KEY_A });
+      assert.equal(badLevel.statusCode, 400);
+      assert.equal(badLevel.json.error.code, "VALIDATION_ERROR");
+
+      // Bounded buffer: 30 log lines against an app-level capacity of 10.
+      const smallEnv: NodeJS.ProcessEnv = {
+        ...sharedEnv,
+        NETWORK_BUFFER_CAPACITY: "10",
+        CONSOLE_BUFFER_CAPACITY: "10",
+        MAX_SESSIONS: "2",
+        SESSION_IDLE_TIMEOUT: "60000",
+        SCREENSHOT_DIR: path.join(tempDir, "screenshots-small"),
+        SCREENSHOT_MAX_AGE: "60000",
+      };
+      const smallApp = await createApp({
+        config: loadConfig(smallEnv),
+        logger: false,
+        network: { allowPrivateNetwork: true },
+      });
+      const sidC = (await createSession(smallApp)).id;
+      await call(smallApp, "POST", `/v1/sessions/${sidC}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/console-flood` },
+      });
+      let flooded: ConsoleRecord[] = [];
+      await waitFor(async () => {
+        const response = await call(smallApp, "GET", `/v1/sessions/${sidC}/console`, { key: KEY_A });
+        flooded = response.json.data?.entries ?? [];
+        return flooded.length >= 10;
+      }, 10_000, 200);
+      assert.equal(flooded.length, 10);
+      assert.equal(flooded[0]!.text, "flood line 20");
+      assert.ok(flooded[9]!.text.startsWith("flood line 29"));
+      await smallApp.app.close().catch(() => undefined);
+
+      await call(main!, "DELETE", `/v1/sessions/${sid}`, { key: KEY_A });
+      await call(main!, "DELETE", `/v1/sessions/${sidB}`, { key: KEY_A });
+
+    });
+
+    await t.test("13. page details inspection returns capped structured DOM data", async () => {
+      const sid = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability` },
+      });
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sid}/page`, { key: KEY_A });
+        return response.json.data?.title === "Observability Test Page";
+      }, 10_000, 200);
+
+      // Default response stays lightweight: no structured collections.
+      const plain = await call(main!, "GET", `/v1/sessions/${sid}/page`, { key: KEY_A });
+      assert.equal(plain.json.data.details, undefined);
+
+      const details = await call(main!, "GET", `/v1/sessions/${sid}/page?details=true`, { key: KEY_A });
+      assert.equal(details.statusCode, 200, JSON.stringify(details.json));
+      const data = details.json.data;
+      assert.equal(data.details.language, "en");
+      assert.equal(data.details.description, "A page that emits network activity and console output.");
+      assert.ok(data.details.canonicalUrl === null || typeof data.details.canonicalUrl === "string");
+      assert.equal(data.details.readyState, "complete");
+      assert.ok(typeof data.details.scrollWidth === "number");
+      assert.ok(typeof data.details.scrollHeight === "number");
+      assert.ok(data.details.viewport.width > 0);
+
+      const links = data.details.links as Array<{ text: string; href: string; target: string | null }>;
+      assert.equal(links.length, 2);
+      assert.equal(links[0]!.text, "Test link");
+      assert.ok(links[0]!.href.includes("/test-page"));
+      assert.equal(links[0]!.target, "_self");
+      assert.ok(links[1]!.href.includes("example.org"));
+
+      const images = data.details.images as Array<{ src: string; alt: string | null; naturalWidth: number; naturalHeight: number }>;
+      assert.equal(images.length, 1);
+      assert.ok(images[0]!.src.includes("/logo.png"));
+      assert.equal(images[0]!.alt, "Test logo");
+
+      const scripts = data.details.scripts as Array<{ src: string | null; type: string | null; inline: boolean }>;
+      assert.equal(scripts.length, 3);
+      assert.ok(scripts[0]!.src!.includes("/app.js"));
+      assert.equal(scripts[0]!.inline, false);
+      assert.equal(scripts[1]!.src, null);
+      assert.equal(scripts[1]!.inline, true);
+
+      const forms = data.details.forms as Array<{
+        action: string | null;
+        method: string;
+        inputs: Array<{ name: string | null; type: string; placeholder: string | null }>;
+      }>;
+      assert.equal(forms.length, 1);
+      assert.ok(forms[0]!.action!.includes("/submit"));
+      assert.equal(forms[0]!.method, "post");
+      const inputNames = forms[0]!.inputs.map((input) => input.name);
+      assert.deepEqual(inputNames, ["email", "password", "query"]);
+      const passwordInput = forms[0]!.inputs[1]!;
+      assert.equal(passwordInput.type, "password");
+      assert.equal(passwordInput.placeholder, "Password");
+      // Never a value field on inputs.
+      for (const input of forms[0]!.inputs) {
+        assert.equal("value" in input, false);
+      }
+
+      // details=false is explicit and safe.
+      const off = await call(main!, "GET", `/v1/sessions/${sid}/page?details=false`, { key: KEY_A });
+      assert.equal(off.json.data.details, undefined);
+
+      // Invalid query parameter is rejected.
+      const bad = await call(main!, "GET", `/v1/sessions/${sid}/page?details=maybe`, { key: KEY_A });
+      assert.equal(bad.statusCode, 400);
+      assert.equal(bad.json.error.code, "VALIDATION_ERROR");
+
+      // Ownership enforcement on the details branch.
+      const foreign = await call(main!, "GET", `/v1/sessions/${sid}/page?details=true`, { key: KEY_B });
+      assert.equal(foreign.statusCode, 404);
+
+      // Collection limits: 150 links against a cap of 100.
+      const linksHtml = `<!doctype html><html><head><title>Many Links</title></head><body>${"<a href='/x'>Link</a>".repeat(150)}</body></html>`;
+      const limitServer = http.createServer((request, response) => {
+        response.writeHead(200, { "Content-Type": "text/html" });
+        response.end(linksHtml);
+      });
+      await new Promise<void>((resolve) => limitServer.listen(0, "127.0.0.1", resolve));
+      const limitAddress = limitServer.address();
+      assert.ok(limitAddress !== null && typeof limitAddress !== "string");
+      const limitBase = `http://127.0.0.1:${limitAddress.port}`;
+      const sidL = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sidL}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${limitBase}/` },
+      });
+      let limitedDetails: JsonRecord[] = [];
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sidL}/page?details=true`, { key: KEY_A });
+        limitedDetails = response.json.data?.details?.links ?? [];
+        return limitedDetails.length === 100;
+      }, 10_000, 200);
+      assert.equal(limitedDetails.length, 100);
+      const stats = (await call(main!, "GET", `/v1/sessions/${sidL}/page`, { key: KEY_A })).json.data.stats;
+      assert.equal(stats.links, 150);
+      await call(main!, "DELETE", `/v1/sessions/${sidL}`, { key: KEY_A });
+      await new Promise<void>((resolve, reject) => limitServer.close((error) => (error ? reject(error) : resolve())));
+
+      await call(main!, "DELETE", `/v1/sessions/${sid}`, { key: KEY_A });
+    });
+
+    await t.test("14. content endpoint returns html format with truncation and value stripping", async () => {
+      const sid = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability` },
+      });
+      await waitFor(
+        async () =>
+          (await call(main!, "GET", `/v1/sessions/${sid}/page`, { key: KEY_A })).json.data?.title ===
+          "Observability Test Page",
+        10_000,
+        200,
+      );
+
+      // Text format remains the default and backward compatible.
+      const text = await call(main!, "GET", `/v1/sessions/${sid}/content`, { key: KEY_A });
+      assert.equal(text.statusCode, 200, JSON.stringify(text.json));
+      assert.equal(text.json.data.format, "text");
+      assert.equal(typeof text.json.data.text, "string");
+      assert.ok((text.json.data.text as string).includes("Observability"));
+      assert.equal(text.json.data.totalCharacters, (text.json.data.text as string).length);
+      assert.equal(text.json.data.truncated, false);
+      const explicitText = await call(main!, "GET", `/v1/sessions/${sid}/content?format=text`, { key: KEY_A });
+      assert.equal(explicitText.json.data.format, "text");
+
+      const html = await call(main!, "GET", `/v1/sessions/${sid}/content?format=html`, { key: KEY_A });
+      assert.equal(html.statusCode, 200, JSON.stringify(html.json));
+      assert.equal(html.json.data.format, "html");
+      const markup = html.json.data.html as string;
+      assert.ok(typeof markup === "string");
+      assert.ok(markup.length > 0);
+      assert.ok(markup.includes("<body"));
+      assert.ok(markup.includes("Observability"));
+      assert.equal(html.json.data.totalCharacters, markup.length);
+      assert.equal(html.json.data.truncated, false);
+      // No content field in html mode (schema-level separation).
+      assert.equal(html.json.data.content, undefined);
+
+      // Sensitive values are stripped from the returned markup.
+      assert.ok(!markup.includes("SECRET_TOKEN_VALUE"));
+
+      // A page with prefilled form values: they must not appear in the HTML.
+      const valuePage = `<!doctype html><html><head><title>Values</title></head><body>
+        <input name="query" value="prefilled-secret-value">
+        <textarea name="notes">textarea-secret-value</textarea>
+        <input type="checkbox" name="agree" checked>
+      </body></html>`;
+      const valueServer = http.createServer((request, response) => {
+        response.writeHead(200, { "Content-Type": "text/html" });
+        response.end(valuePage);
+      });
+      await new Promise<void>((resolve) => valueServer.listen(0, "127.0.0.1", resolve));
+      const valueAddress = valueServer.address();
+      assert.ok(valueAddress !== null && typeof valueAddress !== "string");
+      const valueBase = `http://127.0.0.1:${valueAddress.port}`;
+      const sidV = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sidV}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${valueBase}/` },
+      });
+      let valueHtml = "";
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sidV}/content?format=html`, { key: KEY_A });
+        valueHtml = response.json.data?.html ?? "";
+        return valueHtml.length > 0;
+      }, 10_000, 200);
+      assert.ok(!valueHtml.includes("prefilled-secret-value"), valueHtml);
+      assert.ok(!valueHtml.includes("textarea-secret-value"), valueHtml);
+      assert.ok(!valueHtml.includes("checked"), valueHtml);
+      await call(main!, "DELETE", `/v1/sessions/${sidV}`, { key: KEY_A });
+      await new Promise<void>((resolve, reject) => valueServer.close((error) => (error ? reject(error) : resolve())));
+
+      // Truncation: a document larger than the test CONTENT_MAX_CHARS of 500.
+      const bigPage = `<!doctype html><html><head><title>Big</title></head><body>${"<p>filler content that keeps repeating </p>".repeat(80)}</body></html>`;
+      const bigServer = http.createServer((request, response) => {
+        response.writeHead(200, { "Content-Type": "text/html" });
+        response.end(bigPage);
+      });
+      await new Promise<void>((resolve) => bigServer.listen(0, "127.0.0.1", resolve));
+      const bigAddress = bigServer.address();
+      assert.ok(bigAddress !== null && typeof bigAddress !== "string");
+      const bigBase = `http://127.0.0.1:${bigAddress.port}`;
+      const sidB = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sidB}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${bigBase}/` },
+      });
+      let bigHtml = "";
+      await waitFor(async () => {
+        const response = await call(main!, "GET", `/v1/sessions/${sidB}/content?format=html`, { key: KEY_A });
+        bigHtml = response.json.data?.html ?? "";
+        return bigHtml.length > 0;
+      }, 10_000, 200);
+      const bigData = (await call(main!, "GET", `/v1/sessions/${sidB}/content?format=html`, { key: KEY_A })).json.data;
+      assert.equal(bigData.html.length, 2000);
+      assert.ok(bigData.totalCharacters > 2000);
+      assert.equal(bigData.truncated, true);
+      await call(main!, "DELETE", `/v1/sessions/${sidB}`, { key: KEY_A });
+      await new Promise<void>((resolve, reject) => bigServer.close((error) => (error ? reject(error) : resolve())));
+
+      // Invalid format is rejected; ownership is enforced.
+      const badFormat = await call(main!, "GET", `/v1/sessions/${sid}/content?format=xml`, { key: KEY_A });
+      assert.equal(badFormat.statusCode, 400);
+      assert.equal(badFormat.json.error.code, "VALIDATION_ERROR");
+      const foreign = await call(main!, "GET", `/v1/sessions/${sid}/content?format=html`, { key: KEY_B });
+      assert.equal(foreign.statusCode, 404);
+
+      await call(main!, "DELETE", `/v1/sessions/${sid}`, { key: KEY_A });
+    });
+
+    await t.test("15. timed wait and settleMs improve SPA handling", async () => {
+      const sid = (await createSession(main!)).id;
+      await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability` },
+      });
+
+      // Timed wait without a selector.
+      const timed = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", duration: 300 },
+      });
+      assert.equal(timed.statusCode, 200, JSON.stringify(timed.json));
+      assert.equal(timed.json.data.action, "wait");
+      assert.equal(timed.json.data.duration, 300);
+      assert.ok(typeof timed.json.data.elapsedMs === "number");
+      assert.ok(timed.json.data.elapsedMs >= 300, `elapsed ${timed.json.data.elapsedMs}`);
+      assert.equal(timed.json.data.completed, true);
+      assert.equal(timed.json.data.selector, undefined);
+
+      // Selector wait keeps working and returns its selector.
+      const selectorWait = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", selector: "#status" },
+      });
+      assert.equal(selectorWait.statusCode, 200, JSON.stringify(selectorWait.json));
+      assert.equal(selectorWait.json.data.selector, "#status");
+      assert.equal(selectorWait.json.data.state, "visible");
+      assert.equal(selectorWait.json.data.duration, undefined);
+
+      // Invalid: duration must be an integer between 1 and 30000.
+      const tooSmall = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", duration: 0 },
+      });
+      assert.equal(tooSmall.statusCode, 400);
+      assert.equal(tooSmall.json.error.code, "VALIDATION_ERROR");
+
+      const tooBig = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", duration: 60000 },
+      });
+      assert.equal(tooBig.statusCode, 400);
+      assert.equal(tooBig.json.error.code, "VALIDATION_ERROR");
+
+      const notInteger = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", duration: 100.5 },
+      });
+      assert.equal(notInteger.statusCode, 400);
+
+      // Both selector and duration: rejected (mutually exclusive).
+      const both = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", duration: 100, selector: "#status" },
+      });
+      assert.equal(both.statusCode, 400);
+
+      // Neither selector nor duration: rejected.
+      const neither = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait" },
+      });
+      assert.equal(neither.statusCode, 400);
+
+      // settleMs waits after the navigation condition completes.
+      const settled = await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability`, settleMs: 400 },
+      });
+      assert.equal(settled.statusCode, 200, JSON.stringify(settled.json));
+      assert.equal(settled.json.title, "Observability Test Page");
+
+      // settleMs over the configured maximum is rejected before navigating.
+      const tooLong = await call(main!, "POST", `/v1/sessions/${sid}/navigate`, {
+        key: KEY_A,
+        payload: { url: `${baseUrl}/observability`, settleMs: 9999 },
+      });
+      assert.equal(tooLong.statusCode, 400);
+      assert.equal(tooLong.json.error.code, "INVALID_REQUEST");
+      // No navigation happened: the session stays on the previous page.
+      const current = await call(main!, "GET", `/v1/sessions/${sid}/page`, { key: KEY_A });
+      assert.equal(current.json.data.url, `${baseUrl}/observability`);
+
+      // Duration above the action timeout is rejected, not silently shortened.
+      const overTimeout = await call(main!, "POST", `/v1/sessions/${sid}/interact`, {
+        key: KEY_A,
+        payload: { action: "wait", duration: 15000 },
+      });
+      assert.equal(overTimeout.statusCode, 400);
+      assert.equal(overTimeout.json.error.code, "INTERACTION_FAILED");
+      assert.ok(String(overTimeout.json.error.message).includes("action timeout"));
+
+      await call(main!, "DELETE", `/v1/sessions/${sid}`, { key: KEY_A });
+    });
+
+    await t.test("16. observability agent tools work with ownership checks", async () => {
+      const sid = (await createSession(main!)).id;
+      const execute = async (tool: string, args: JsonRecord, key: string, sessionId: string) =>
+        (
+          await call(main!, "POST", "/v1/agent/execute", {
+            key,
+            payload: { sessionId, tool, arguments: args },
+          })
+        ).json.result;
+
+      await execute("browser_navigate", { url: `${baseUrl}/observability` }, KEY_A, sid);
+      let network: NetworkRecord[] = [];
+      await waitFor(async () => {
+        const result = await execute("browser_get_network", { limit: 100 }, KEY_A, sid);
+        network = result?.requests ?? [];
+        const feedReady = network.some((entry) => entry.url.includes("/api/feed") && entry.status === 200);
+        return network.length >= 6 && feedReady;
+      }, 10_000, 200);
+      assert.ok(network.length >= 6);
+      const feedEntry = network.find((entry) => entry.url.includes("/api/feed"));
+      assert.ok(feedEntry, JSON.stringify(network));
+      assert.ok(feedEntry!.url.includes("token=REDACTED"));
+      assert.ok(!feedEntry!.url.includes("SECRET_TOKEN_VALUE"));
+
+      // Type filter through the agent tool.
+      const filtered = (await execute("browser_get_network", { type: "fetch", limit: 100 }, KEY_A, sid)) as {
+        requests: NetworkRecord[];
+      };
+      assert.ok(filtered.requests.length >= 3);
+      assert.ok(filtered.requests.every((entry) => entry.resourceType === "fetch"));
+
+      // failed filter and clear.
+      const failedOnly = (await execute("browser_get_network", { failed: true, limit: 100 }, KEY_A, sid)) as {
+        requests: NetworkRecord[];
+      };
+      assert.equal(failedOnly.requests.length, 1);
+      assert.equal(failedOnly.requests[0]!.failed, true);
+      // Clear drains: the last result is returned, then the buffer is emptied.
+      const drainedNetwork = (await execute("browser_get_network", { limit: 100 }, KEY_A, sid)) as {
+        requests: NetworkRecord[];
+      };
+      assert.ok(drainedNetwork.requests.length > 0);
+      await execute("browser_get_network", { clear: true }, KEY_A, sid);
+      const clearedNetwork = (await execute("browser_get_network", { clear: false }, KEY_A, sid)) as {
+        requests: NetworkRecord[];
+      };
+      assert.equal(clearedNetwork.requests.length, 0);
+
+      let consoleEntries: ConsoleRecord[] = [];
+      await waitFor(async () => {
+        const result = await execute("browser_get_console", { limit: 100 }, KEY_A, sid);
+        consoleEntries = result?.entries ?? [];
+        return consoleEntries.length >= 5;
+      }, 10_000, 200);
+      assert.ok(consoleEntries.length >= 5);
+      assert.ok(consoleEntries.some((entry) => entry.level === "error"));
+      const errorsOnly = (await execute("browser_get_console", { level: "error" }, KEY_A, sid)) as {
+        entries: ConsoleRecord[];
+      };
+      assert.ok(errorsOnly.entries.length >= 1);
+      assert.ok(errorsOnly.entries.every((entry) => entry.level === "error"));
+      const drainedConsole = (await execute("browser_get_console", { limit: 100 }, KEY_A, sid)) as {
+        entries: ConsoleRecord[];
+      };
+      assert.ok(drainedConsole.entries.length > 0);
+      await execute("browser_get_console", { clear: true }, KEY_A, sid);
+      const clearedConsole = (await execute("browser_get_console", { clear: false }, KEY_A, sid)) as {
+        entries: ConsoleRecord[];
+      };
+      assert.equal(clearedConsole.entries.length, 0);
+
+      const details = (await execute("browser_inspect_details", {}, KEY_A, sid)) as JsonRecord;
+      const detailLinks = details.details?.links as JsonRecord[];
+      assert.equal(detailLinks.length, 2);
+      assert.ok(JSON.stringify(details).includes("password"));
+      assert.ok(!JSON.stringify(details).includes("SECRET_TOKEN_VALUE"));
+
+      const htmlResult = (await execute("browser_get_html", {}, KEY_A, sid)) as JsonRecord;
+      assert.equal(htmlResult.format, "html");
+      assert.ok(typeof htmlResult.html === "string");
+      assert.ok(!String(htmlResult.html).includes("SECRET_TOKEN_VALUE"));
+      assert.ok(String(htmlResult.html).length <= 2000);
+
+      // KEY_B cannot use KEY_A's session through the agent tools.
+      const foreign = await call(main!, "POST", "/v1/agent/execute", {
+        key: KEY_B,
+        payload: { sessionId: sid, tool: "browser_get_network", arguments: {} },
+      });
+      assert.equal(foreign.statusCode, 404);
+      assert.equal(foreign.json.error.code, "SESSION_NOT_FOUND");
+
+      // Unknown args are rejected: additionalProperties stays false.
+      const extraArg = await call(main!, "POST", "/v1/agent/execute", {
+        key: KEY_A,
+        payload: { sessionId: sid, tool: "browser_get_network", arguments: { bogus: 1 } },
+      });
+      assert.equal(extraArg.statusCode, 400);
+      assert.equal(extraArg.json.error.code, "INVALID_TOOL_ARGUMENTS");
+
+      await execute("browser_close", {}, KEY_A, sid);
+    });
+
+    await t.test("17. maximum concurrent session limit is enforced", async () => {
       const first = await createSession(main!);
       const second = await createSession(main!);
 
@@ -734,7 +1543,7 @@ test("404Browser V1 API integration", async (t) => {
       assert.equal(metrics.json.data.activeSessions, 0);
     });
 
-    await t.test("12. idle sessions are cleaned up automatically", async () => {
+    await t.test("18. idle sessions are cleaned up automatically", async () => {
       const idleSession = await createSession(main!);
       const expired = await waitFor(async () => {
         const response = await call(main!, "GET", `/v1/sessions/${idleSession.id}`);
@@ -746,7 +1555,7 @@ test("404Browser V1 API integration", async (t) => {
       assert.equal(metrics.json.data.activeSessions, 0);
     });
 
-    await t.test("13. browser disconnection is handled safely and Chromium restarts", async () => {
+    await t.test("19. browser disconnection is handled safely and Chromium restarts", async () => {
       const victim = await createSession(main!);
       const nav = await call(main!, "POST", `/v1/sessions/${victim.id}/navigate`, {
         payload: { url: `${baseUrl}/test-page`, waitUntil: "domcontentloaded" },
@@ -781,7 +1590,7 @@ test("404Browser V1 API integration", async (t) => {
       assert.equal(metrics.json.data.browser, "connected");
     });
 
-    await t.test("14. blocked internal destinations are rejected before any connection", async () => {
+    await t.test("20. blocked internal destinations are rejected before any connection", async () => {
       const secureSession = await createSession(secure!, { viewport: { width: 800, height: 600 } });
       const blockedUrls = [
         `${baseUrl}/secret`,
@@ -825,7 +1634,7 @@ test("404Browser V1 API integration", async (t) => {
       assert.equal(metrics.json.data.browser, "connected");
     });
 
-    await t.test("15. unknown endpoints use the error envelope", async () => {
+    await t.test("21. unknown endpoints use the error envelope", async () => {
       const response = await call(main!, "GET", "/v1/does-not-exist");
       assert.equal(response.statusCode, 404);
       assert.equal(response.json.success, false);
@@ -833,7 +1642,7 @@ test("404Browser V1 API integration", async (t) => {
       assert.equal(typeof response.json.error.message, "string");
     });
 
-    await t.test("16. API rate limiting returns 429 and uses separate buckets per API key", async () => {
+    await t.test("22. API rate limiting returns 429 and uses separate buckets per API key", async () => {
       const limitedConfig = loadConfig({
         ...sharedEnv,
         MAX_SESSIONS: "1",

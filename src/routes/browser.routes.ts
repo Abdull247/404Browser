@@ -4,9 +4,16 @@ import type { SessionManager } from "../browser/session-manager.js";
 import type { AppConfig } from "../config/env.js";
 import { requireApiClient } from "../middleware/authentication.js";
 import { interactionSchema, navigateSchema, screenshotSchema } from "../schemas/browser.schema.js";
+import {
+  consoleLogQuerySchema,
+  contentFormatQuerySchema,
+  networkLogQuerySchema,
+  pageDetailsQuerySchema,
+} from "../schemas/observability.schema.js";
 import type { InspectionService } from "../services/inspection.service.js";
 import type { InteractionService } from "../services/interaction.service.js";
 import type { NavigationService } from "../services/navigation.service.js";
+import type { ObservabilityService } from "../services/observability.service.js";
 import type { ScreenshotService } from "../services/screenshot.service.js";
 
 export interface BrowserRoutesDeps {
@@ -16,6 +23,7 @@ export interface BrowserRoutesDeps {
   navigationService: NavigationService;
   inspectionService: InspectionService;
   interactionService: InteractionService;
+  observabilityService: ObservabilityService;
   screenshotService: ScreenshotService;
   startedAt: number;
 }
@@ -51,14 +59,40 @@ export function registerBrowserRoutes(app: FastifyInstance, deps: BrowserRoutesD
 
   app.get<{ Params: SessionParams }>("/sessions/:id/page", async (request) => {
     const client = requireApiClient(request);
-    const page = await deps.inspectionService.getPage(client.id, request.params.id);
+    const details = pageDetailsQuerySchema.parse(request.query ?? {});
+    const page = await deps.inspectionService.getPage(client.id, request.params.id, { details: details.details });
     return { success: true, data: page };
   });
 
   app.get<{ Params: SessionParams }>("/sessions/:id/content", async (request) => {
     const client = requireApiClient(request);
-    const content = await deps.inspectionService.getContent(client.id, request.params.id);
+    const format = contentFormatQuerySchema.parse(request.query ?? {});
+    const content = await deps.inspectionService.getContent(client.id, request.params.id, format.format);
     return { success: true, data: content };
+  });
+
+  app.get<{ Params: SessionParams }>("/sessions/:id/network", async (request) => {
+    const client = requireApiClient(request);
+    const query = networkLogQuerySchema.parse(request.query ?? {});
+    const log = deps.observabilityService.getNetworkLog(
+      client.id,
+      request.params.id,
+      { types: query.type, methods: query.method, statuses: query.status, failed: query.failed, limit: query.limit, since: query.since },
+      query.clear === true,
+    );
+    return { success: true, data: log };
+  });
+
+  app.get<{ Params: SessionParams }>("/sessions/:id/console", async (request) => {
+    const client = requireApiClient(request);
+    const query = consoleLogQuerySchema.parse(request.query ?? {});
+    const log = deps.observabilityService.getConsoleLog(
+      client.id,
+      request.params.id,
+      { levels: query.level, limit: query.limit, since: query.since },
+      query.clear === true,
+    );
+    return { success: true, data: log };
   });
 
   app.post<{ Params: SessionParams }>("/sessions/:id/interact", async (request) => {

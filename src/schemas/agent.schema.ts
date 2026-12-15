@@ -20,4 +20,43 @@ export const agentFillArgsSchema = z
 export const agentScreenshotArgsSchema = screenshotSchema;
 export const agentCloseArgsSchema = z.object({}).strict();
 
+export const agentGetNetworkArgsSchema = z
+  .object({
+    type: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .transform((value) => value.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0))
+      .optional(),
+    method: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .transform((value) => value.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0))
+      .optional(),
+    failed: z.boolean().optional(),
+    limit: z.number().int().min(1).max(1_000).optional(),
+    clear: z.boolean().optional(),
+  })
+  .strict();
+
+export const agentGetConsoleArgsSchema = z
+  .object({
+    level: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .transform((value) => value.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0))
+      .optional(),
+    limit: z.number().int().min(1).max(1_000).optional(),
+    clear: z.boolean().optional(),
+  })
+  .strict();
+
+export const agentInspectDetailsArgsSchema = z.object({}).strict();
+export const agentGetHtmlArgsSchema = z.object({}).strict();
+
 export type AgentExecuteRequest = z.infer<typeof agentExecuteSchema>;

@@ -39,6 +39,8 @@ export const createSessionSchema = z
     timezone: timezoneSchema.optional(),
     userAgent: userAgentSchema.optional(),
     colorScheme: z.enum(["light", "dark"]).optional(),
+    captureNetwork: z.boolean().optional(),
+    captureConsole: z.boolean().optional(),
   })
   .strict();
 

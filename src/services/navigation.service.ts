@@ -10,6 +10,7 @@ import { errorMessage, isPlaywrightTimeout, isTargetClosedError } from "./playwr
 export interface NavigateInput {
   url: string;
   waitUntil?: NavigationWaitUntil;
+  settleMs?: number;
 }
 
 export interface NavigationResult {
@@ -52,6 +53,10 @@ export class NavigationService {
       throw errors.destinationBlocked();
     }
 
+    if ((input.settleMs ?? 0) > this.config.maxSettleMs) {
+      throw errors.invalidRequest(`settleMs must not exceed ${this.config.maxSettleMs} ms.`);
+    }
+
     const timeout = this.config.navigationTimeoutMs;
     let response: Response | null;
 
@@ -85,6 +90,14 @@ export class NavigationService {
     }
 
     try {
+      if ((input.settleMs ?? 0) > 0) {
+        // A bounded settle window after the navigation condition completes,
+        // used for SPA pages that keep loading data. Node timer, not page JS.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, input.settleMs as number);
+          timer.unref();
+        });
+      }
       const title = (await session.page.title()).slice(0, 512);
       const result: NavigationResult = {
         url: finalUrl,

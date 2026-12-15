@@ -6,6 +6,8 @@ export const navigateSchema = z
   .object({
     url: z.string().min(1).max(2048),
     waitUntil: waitUntilSchema.optional(),
+    /** Extra bounded wait after the navigation condition completes. */
+    settleMs: z.number().int().min(0).max(30_000).optional(),
   })
   .strict();
 
@@ -62,10 +64,17 @@ export const scrollActionSchema = z
 export const waitActionSchema = z
   .object({
     action: z.literal("wait"),
-    selector: selectorSchema,
+    /** CSS selector to wait for. Either selector or duration is required. */
+    selector: selectorSchema.optional(),
     state: z.enum(["attached", "detached", "visible", "hidden"]).optional(),
+    /** Timed wait in milliseconds, without a selector. */
+    duration: z.number().int().min(1).max(30_000).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (value) => (value.selector === undefined) !== (value.duration === undefined),
+    "Provide either selector or duration, not both.",
+  );
 
 export const interactionSchema = z.discriminatedUnion("action", [
   clickActionSchema,
@@ -86,4 +95,5 @@ export const screenshotSchema = z
 
 export type NavigateRequest = z.infer<typeof navigateSchema>;
 export type InteractionRequest = z.infer<typeof interactionSchema>;
+export type InteractionWaitRequest = Extract<InteractionRequest, { action: "wait" }>;
 export type ScreenshotRequest = z.infer<typeof screenshotSchema>;

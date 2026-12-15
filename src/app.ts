@@ -15,6 +15,7 @@ import { registerSessionRoutes } from "./routes/session.routes.js";
 import { InspectionService } from "./services/inspection.service.js";
 import { InteractionService } from "./services/interaction.service.js";
 import { NavigationService } from "./services/navigation.service.js";
+import { ObservabilityService } from "./services/observability.service.js";
 import { ScreenshotService } from "./services/screenshot.service.js";
 import { NetworkGuard, type NetworkGuardOptions } from "./utils/network-security.js";
 
@@ -79,11 +80,13 @@ export async function createApp(options: CreateAppOptions): Promise<AppInstance>
     const navigationService = new NavigationService(activeSessionManager, networkGuard, config, app.log);
     const inspectionService = new InspectionService(activeSessionManager, config);
     const interactionService = new InteractionService(activeSessionManager, config.actionTimeoutMs, app.log);
+    const observabilityService = new ObservabilityService(activeSessionManager, config);
     const toolRegistry = new AgentToolRegistry({
       sessionManager: activeSessionManager,
       navigationService,
       inspectionService,
       interactionService,
+      observabilityService,
       screenshotService: activeScreenshotService,
       logger: app.log,
     });
@@ -112,6 +115,7 @@ export async function createApp(options: CreateAppOptions): Promise<AppInstance>
           navigationService,
           inspectionService,
           interactionService,
+          observabilityService,
           screenshotService: activeScreenshotService,
           startedAt,
         });

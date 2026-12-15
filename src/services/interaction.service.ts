@@ -1,6 +1,6 @@
 import type { FastifyBaseLogger } from "fastify";
 import type { SessionManager } from "../browser/session-manager.js";
-import type { InteractionRequest } from "../schemas/browser.schema.js";
+import type { InteractionRequest, InteractionWaitRequest } from "../schemas/browser.schema.js";
 import { AppError, errors } from "../utils/errors.js";
 import {
   errorMessage,
@@ -19,6 +19,8 @@ export interface InteractionResult {
   state?: string;
   scrollX?: number;
   scrollY?: number;
+  duration?: number;
+  elapsedMs?: number;
 }
 
 export class InteractionService {
@@ -91,11 +93,15 @@ export class InteractionService {
           };
         }
         case "wait": {
+          if (request.duration !== undefined) {
+            return await this.timedWait(page, request);
+          }
+          const selector = request.selector as string; // schema: selector xor duration
           const state = request.state ?? "visible";
-          await page.locator(request.selector).waitFor({ state, timeout });
+          await page.locator(selector).waitFor({ state, timeout });
           return {
             action: "wait",
-            selector: request.selector,
+            selector,
             state,
             url: page.url(),
             completed: true,
@@ -106,6 +112,52 @@ export class InteractionService {
       if (error instanceof AppError) throw error;
       throw this.translateError(error, session.blockedRequests.length > 0);
     }
+  }
+
+  /**
+   * Timed wait for SPA-style settling. Uses a Node timer, never page
+   * JavaScript. The duration is bounded by the schema and the action timeout.
+   */
+  private async timedWait(
+    page: import("playwright").Page,
+    request: InteractionWaitRequest,
+  ): Promise<InteractionResult> {
+    const duration = request.duration as number; // caller checked
+    if (duration > this.actionTimeoutMs) {
+      // A timed wait must stay inside the configured action timeout, so no
+      // wait can outlive the operation budget. Reject instead of shortening.
+      throw new AppError(
+        "INTERACTION_FAILED",
+        `duration ${duration} ms exceeds the configured action timeout of ${this.actionTimeoutMs} ms.`,
+        400,
+      );
+    }
+    const effectiveTimeout = duration;
+    const startedAt = Date.now();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        page.removeListener("close", onClose);
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      const timer = setTimeout(() => finish(), effectiveTimeout);
+      timer.unref?.();
+      const onClose = (): void =>
+        finish(errors.browserUnavailable("The browser session is no longer available."));
+      page.once("close", onClose);
+    });
+    const elapsedMs = Date.now() - startedAt;
+    return {
+      action: "wait",
+      duration,
+      elapsedMs,
+      url: page.url(),
+      completed: true,
+    };
   }
 
   private translateError(error: unknown, requestBlocked: boolean): AppError {

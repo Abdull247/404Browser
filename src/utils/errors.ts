@@ -49,6 +49,9 @@ export const errors = {
   invalidUrl(): AppError {
     return new AppError("INVALID_URL", "The URL is not valid. Include the http:// or https:// scheme.", 400);
   },
+  invalidRequest(message: string): AppError {
+    return new AppError("INVALID_REQUEST", message, 400);
+  },
   browserUnavailable(message = "The browser is not available. Try again shortly."): AppError {
     return new AppError("BROWSER_UNAVAILABLE", message, 503);
   },

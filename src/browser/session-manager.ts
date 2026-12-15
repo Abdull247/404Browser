@@ -4,6 +4,7 @@ import type { AppConfig } from "../config/env.js";
 import { AppError, errors } from "../utils/errors.js";
 import { BrowserManager } from "./browser-manager.js";
 import type { BrowserSession, CreateSessionInput, SessionMetadata } from "./browser-types.js";
+import type { SessionRecorder } from "./observability.js";
 import { PageManager } from "./page-manager.js";
 
 const MAX_CLEANUP_INTERVAL_MS = 30_000;
@@ -84,6 +85,7 @@ export class SessionManager {
         page: bundle.page,
         ownerId,
         blockedRequests: bundle.blockedRequests,
+        recorder: bundle.recorder,
       };
 
       this.sessions.set(session.id, session);
@@ -146,6 +148,13 @@ export class SessionManager {
     if (session.status !== "active") return;
 
     session.status = "closing";
+    // Remove observability listeners before closing so no handlers run while
+    // the context tears down, and so closed sessions release their buffers.
+    try {
+      session.recorder.detach();
+    } catch {
+      // The page may already be gone.
+    }
     const closePromise = (async (): Promise<void> => {
       try {
         await waitForClose(session.context.close());
@@ -217,6 +226,11 @@ export class SessionManager {
 
     for (const session of affected) {
       session.status = "closed";
+      try {
+        session.recorder.detach();
+      } catch {
+        // The browser is already gone; listeners died with it.
+      }
       void session.context.close().catch(() => undefined);
     }
 

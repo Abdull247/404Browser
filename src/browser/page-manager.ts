@@ -4,6 +4,7 @@ import type { AppConfig } from "../config/env.js";
 import { AppError } from "../utils/errors.js";
 import type { NetworkGuard } from "../utils/network-security.js";
 import type { CreateSessionInput, ViewportSize } from "./browser-types.js";
+import { createSessionRecorder, type SessionRecorder } from "./observability.js";
 
 export const DEFAULT_VIEWPORT: ViewportSize = { width: 1280, height: 720 };
 export const DEFAULT_LOCALE = "en-US";
@@ -15,6 +16,8 @@ export interface PageBundle {
   page: Page;
   /** Shared array that receives URLs blocked by the request interceptor. */
   blockedRequests: string[];
+  /** Passive per-session network and console recorders. */
+  recorder: SessionRecorder;
 }
 
 /**
@@ -104,7 +107,17 @@ export class PageManager {
         this.logger.warn({ sessionId }, "Browser page crashed");
       });
 
-      return { context, page, blockedRequests };
+      // Observability listeners are passive: they observe Playwright events
+      // and never alter request handling. The SSRF route interceptor above
+      // stays the single authority for what leaves the browser.
+      const recorder = createSessionRecorder(
+        page,
+        input,
+        this.config.networkEventBufferCapacity,
+        this.config.consoleEventBufferCapacity,
+      );
+
+      return { context, page, blockedRequests, recorder };
     } catch (error) {
       // Do not leak a partially configured context if page setup fails.
       await context.close().catch(() => undefined);
