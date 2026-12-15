@@ -1,0 +1,21 @@
+# Dependencies and builds
+node_modules/
+dist/
+dist-test/
+*.tsbuildinfo
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Runtime output
+screenshots/*
+!screenshots/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Test output
+coverage/
+test-results/
+playwright-report/

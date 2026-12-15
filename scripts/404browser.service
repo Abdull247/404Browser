@@ -1,0 +1,44 @@
+[Unit]
+Description=404Browser headless browser API
+Documentation=file:/opt/404browser/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=404browser
+Group=404browser
+WorkingDirectory=/opt/404browser
+
+# Node.js and Playwright browser location. The browser is installed under
+# /opt/404browser/ms-playwright so the service user can read it.
+Environment=NODE_ENV=production
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/404browser/ms-playwright
+
+# Required. Contains API_KEYS and the other settings from .env.example.
+# Keep it out of version control: chown root:404browser, chmod 640.
+EnvironmentFile=/opt/404browser/.env
+
+ExecStart=/usr/bin/node /opt/404browser/dist/server.js
+
+# Restart only after an unexpected exit. SIGTERM shutdown exits with code 0.
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=25
+LimitNOFILE=65535
+SyslogIdentifier=404browser
+StandardOutput=journal
+StandardError=journal
+
+# Optional hardening can be added after verifying Chromium starts on the host:
+# NoNewPrivileges=true
+# PrivateTmp=true
+# ProtectSystem=strict
+# ProtectHome=true
+# ReadWritePaths=/opt/404browser/screenshots /opt/404browser/logs
+
+[Install]
+WantedBy=multi-user.target

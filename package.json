@@ -1,0 +1,30 @@
+{
+  "name": "404browser",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight, self-hosted headless browser API and AI agent browser tool provider.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "tsx watch --clear-screen=false src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node --import tsx --test --test-concurrency=1 tests/unit.test.ts tests/api.test.ts",
+    "test:unit": "node --import tsx --test tests/unit.test.ts",
+    "test:api": "node --import tsx --test --test-concurrency=1 tests/api.test.ts",
+    "browser:install": "playwright install chromium"
+  },
+  "dependencies": {
+    "fastify": "^5.12.9",
+    "playwright": "^1.66.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}
